@@ -419,3 +419,53 @@ def test_receiver_evidence_is_scoped_to_its_function(repo, tmp_path):
         assert by_line[11] == "get"
     finally:
         store.close()
+
+
+@pytest.mark.parametrize("source", ["parameter", "return", "assignment"])
+@pytest.mark.parametrize(("annotation", "receiver"), [
+    ("Optional[Pool]", "Pool"),
+    ("Pool | None", "Pool"),
+    ("None | Pool", "Pool"),
+    ("Union[Pool, None]", "Pool"),
+    ("Union[None, Pool]", "Pool"),
+    ("'Union[Pool, None]'", "Pool"),
+    ("Optional[Union[Pool, None]]", "Pool"),
+    ("typing.Union[Pool, None]", "Pool"),
+    ("Pool | Other", None),
+    ("Union[Pool, Other]", None),
+    ("Optional[Pool | Other]", None),
+])
+def test_python_union_receiver_evidence(tmp_path, source, annotation, receiver):
+    root = tmp_path / "repo"
+    if source == "parameter":
+        caller = f"def caller(value: {annotation}):\n"
+    elif source == "return":
+        caller = (
+            f"def factory() -> {annotation}:\n"
+            "    return Pool()\n\n"
+            "def caller():\n"
+            "    value = factory()\n"
+        )
+    else:
+        caller = f"def caller():\n    value: {annotation} = get_value()\n"
+    path = _write(
+        root, "m.py",
+        "import typing\nfrom typing import Optional, Union\n\n"
+        "class Pool:\n    def urlopen(self): pass\n\n"
+        "class Other:\n    def urlopen(self): pass\n\n"
+        f"{caller}    if value is not None:\n        value.urlopen()\n",
+    )
+    store = _resolved_store(root, tmp_path)
+    try:
+        caller_id = f"{_posix(path)}::caller"
+        targets = {
+            row["target_qualified"] for row in store._conn.execute(
+                "SELECT target_qualified FROM edges "
+                "WHERE source_qualified = ? AND kind = 'CALLS' "
+                "AND (target_qualified = 'urlopen' OR target_qualified LIKE '%.urlopen')",
+                (caller_id,),
+            )
+        }
+        assert targets == ({f"{_posix(path)}::{receiver}.urlopen"} if receiver else {"urlopen"})
+    finally:
+        store.close()
