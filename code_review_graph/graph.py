@@ -3330,6 +3330,13 @@ class GraphStore:
             target stays bare for the unresolved path to explain.
         """
         binding = edge_extra.get("receiver_binding")
+        if binding == "python_lexical":
+            # A bare Python name outside a class body does not look up class
+            # members. The parser has already resolved any local nested def.
+            return [
+                candidate for candidate in candidates
+                if parent_lookup.get(candidate[0]) is None
+            ]
         if binding == "module":
             module_file = edge_extra.get("receiver_module")
             if not isinstance(module_file, str) or not module_file:

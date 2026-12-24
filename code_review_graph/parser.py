@@ -261,6 +261,19 @@ class _PythonScopeBindingVisitor(ast.NodeVisitor):
     def visit_Global(self, node: ast.Global) -> None:  # noqa: N802
         self.names.update(node.names)
 
+def _python_enclosing_body_kind(node) -> Optional[str]:
+    """Nearest lexical body, excluding decorators and default arguments."""
+    child = node
+    parent = child.parent
+    while parent is not None:
+        if parent.type in ("function_definition", "class_definition", "lambda"):
+            body = parent.child_by_field_name("body")
+            if body is not None and body.id == child.id:
+                return parent.type
+        child, parent = parent, parent.parent
+    return None
+
+
 def _python_function_scope_bindings(
     source: bytes,
 ) -> dict[tuple[int, int], tuple[frozenset[str], frozenset[str]]]:
@@ -8454,6 +8467,7 @@ class CodeParser:
         symbols: dict[str, list[tuple[str, Optional[str]]]] = {}
         callable_symbols: dict[str, list[tuple[str, Optional[str]]]] = {}
         source_scopes: dict[str, Optional[str]] = {}
+        python_class_methods: set[str] = set()
         for node in nodes:
             if node.kind in ("Function", "Class", "Type", "Test"):
                 bare = node.name
@@ -8467,6 +8481,11 @@ class CodeParser:
                 ):
                     callable_symbols[bare].append(entry)
                 source_scopes[qualified] = node.parent_name
+                if (
+                    node.language == "python" and node.kind in ("Function", "Test")
+                    and node.parent_name and not node.extra.get("python_nested_function")
+                ):
+                    python_class_methods.add(qualified)
 
         go_receivers = {
             self._node_qualified(node): node.extra["go_receiver"]
@@ -8534,6 +8553,7 @@ class CodeParser:
                 edge.extra.get("receiver_form") == "expression"
             )
             scope = source_scopes.get(edge.source)
+            python_lexical = edge.extra.get("receiver_binding") == "python_lexical"
             if (
                 scope in disambiguated_scopes
                 and edge.kind in ("CALLS", "REFERENCES")
@@ -8541,27 +8561,36 @@ class CodeParser:
                 and (not has_receiver or receiver in ("self", "this"))
             ):
                 entries = candidate_entries(edge.target, edge.kind)
+                if python_lexical:
+                    entries = [
+                        entry for entry in entries if entry[0] not in python_class_methods
+                    ]
                 local = [qualified for qualified, parent in entries if parent == scope]
                 if len(local) == 1:
+                    extra = dict(edge.extra) if python_lexical else edge.extra
+                    if python_lexical:
+                        extra.pop("receiver_binding", None)
                     edge = EdgeInfo(
                         kind=edge.kind, source=edge.source, target=local[0],
-                        file_path=edge.file_path, line=edge.line, extra=edge.extra,
+                        file_path=edge.file_path, line=edge.line, extra=extra,
                     )
                     resolved.append(edge)
                     continue
                 if entries and not any(parent is None for _, parent in entries):
                     # A same-named member in a different lexical class is
-                    # not evidence of the target of this unbound call. The
+                    # not evidence of the target of this unbound call. Keep
+                    # existing Python lexical evidence; for other calls the
                     # class binding stops post-build resolution choosing it.
-                    edge = EdgeInfo(
-                        kind=edge.kind, source=edge.source, target=edge.target,
-                        file_path=edge.file_path, line=edge.line,
-                        extra={
-                            **edge.extra,
-                            "receiver_binding": "class",
-                            "receiver_class": scope,
-                        },
-                    )
+                    if not python_lexical:
+                        edge = EdgeInfo(
+                            kind=edge.kind, source=edge.source, target=edge.target,
+                            file_path=edge.file_path, line=edge.line,
+                            extra={
+                                **edge.extra,
+                                "receiver_binding": "class",
+                                "receiver_class": scope,
+                            },
+                        )
                     resolved.append(edge)
                     continue
             if (
@@ -8707,7 +8736,10 @@ class CodeParser:
                 and (not has_receiver or cpp_lexical_receiver)
             ):
                 entries = candidate_entries(edge.target, edge.kind)
-                candidates = [qualified for qualified, _ in entries]
+                candidates = [
+                    qualified for qualified, _ in entries
+                    if not python_lexical or qualified not in python_class_methods
+                ]
                 if is_cpp and entries:
                     source_scope = source_scopes.get(edge.source)
                     preferred_scopes: list[Optional[str]] = []
@@ -8759,13 +8791,19 @@ class CodeParser:
                         )
                         resolved.append(edge)
                         continue
+                    # A local nested function may retain a class-shaped graph
+                    # name. Once it is resolved here, no bare-name fallback
+                    # is needed for the call.
+                    extra = dict(edge.extra) if python_lexical else edge.extra
+                    if python_lexical:
+                        extra.pop("receiver_binding", None)
                     edge = EdgeInfo(
                         kind=edge.kind,
                         source=edge.source,
                         target=candidates[0],
                         file_path=edge.file_path,
                         line=edge.line,
-                        extra=edge.extra,
+                        extra=extra,
                     )
             resolved.append(edge)
         return resolved
@@ -17905,6 +17943,14 @@ class CodeParser:
             # for one, cannot intercept constructors.
             method_extra["java_constructor"] = True
 
+        # Nested local functions currently share their enclosing class's graph
+        # parent; they are not methods in the class namespace.
+        if (
+            language == "python" and parent_name
+            and _python_enclosing_body_kind(child) in ("function_definition", "lambda")
+        ):
+            method_extra["python_nested_function"] = True
+
         docstring = self._get_docstring_summary(child, language)
         if docstring:
             method_extra["docstring"] = docstring
@@ -18378,6 +18424,16 @@ class CodeParser:
                     call_name, file_path, language,
                     import_map or {}, defined_names or set(),
                 )
+                if language == "python" and target == call_name:
+                    callee = child.child_by_field_name("function")
+                    if (
+                        callee is not None and callee.type == "identifier"
+                        and _python_enclosing_body_kind(child) != "class_definition"
+                    ):
+                        # Class namespaces are not enclosing lexical function
+                        # scopes. The bare-name fallback may find a module
+                        # function, but cannot guess a class member.
+                        call_extra["receiver_binding"] = "python_lexical"
             edges.append(EdgeInfo(
                 kind="CALLS",
                 source=caller,

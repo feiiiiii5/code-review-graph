@@ -935,6 +935,13 @@ def _bare_call_reaches(edge: GraphEdge, removed: GraphNode) -> bool:
     extra = edge.extra or {}
     if "ambiguous_targets" in extra or "unresolved_targets" in extra:
         return False
+    if extra.get("receiver_binding") == "python_lexical":
+        # Lexical evidence excludes class members, but does not name a
+        # defining file. Keep the ordinary same-file requirement.
+        return (
+            normalize_file_path(edge.file_path) == removed.file_path
+            and GraphStore.receiver_evidence_admits(extra, removed)
+        )
     if "receiver_binding" in extra:
         return GraphStore.receiver_evidence_admits(extra, removed)
     if normalize_file_path(edge.file_path) != removed.file_path:

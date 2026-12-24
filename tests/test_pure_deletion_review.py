@@ -526,3 +526,12 @@ def test_the_action_risk_gate_sees_a_removed_symbol(make_repo, tmp_path):
         ["--input", str(report), "--fail-on-risk", "high", "--quiet"],
     )
     assert exit_code == 3
+
+
+def test_removed_function_does_not_list_unrelated_bare_builtin_call(make_repo):
+    repo, store = make_repo({
+        "lib.py": "def sorted(x):\n    return x\n\ndef keep():\n    return 1\n",
+        "app.py": "def unrelated():\n    return sorted([3, 1])\n",
+    })
+    result = _review(repo, store, {"lib.py": "def keep():\n    return 1\n"})
+    assert _removed(result) == {"sorted": set()}

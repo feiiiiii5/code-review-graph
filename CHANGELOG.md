@@ -89,6 +89,10 @@ builds use far less memory. The graph schema stays at 15. Read the
 
 ### Fixed
 
+- Python: a bare call such as `sorted()` or an imported function inside a
+  method no longer links to a same-named class method. Explicit `self.` and
+  `cls.` calls, module functions and resolved local functions still link.
+  Run `build` once to fix an already-stored graph (#1333).
 - Go: a method call whose receiver's type the parser does not know, such as
   `c.Close()` on a `*Client` from another file or `ts.Close()` on an
   `*httptest.Server`, no longer links as INFERRED to a same-named function or
