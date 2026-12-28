@@ -10,6 +10,11 @@
   Python 3.10 are still known to `install`, `uninstall` and `doctor`; run
   `install` again from Python 3.11 or newer to rewrite them.
 
+### Fixed
+
+- Python and JavaScript/TypeScript calls through local parameters or bindings
+  no longer point to same-named file-scope imports or definitions (#1355).
+
 ## [2.4.0.1] - 2026-12-15
 
 A new `doctor` command shows every copy of code-review-graph you have, which

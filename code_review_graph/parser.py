@@ -120,6 +120,11 @@ _LOCAL_FUNCTION_NAMES: contextvars.ContextVar[Optional[dict[Any, frozenset[str]]
     contextvars.ContextVar("_LOCAL_FUNCTION_NAMES", default=None)
 )
 
+# Lexical bindings cached for one parse, independent of other worker threads.
+_BARE_CALL_BINDINGS: contextvars.ContextVar[
+    Optional[dict[Any, tuple[frozenset[str], frozenset[str]]]]
+] = contextvars.ContextVar("_BARE_CALL_BINDINGS", default=None)
+
 # Marker separating expression-receiver evidence from name-receiver evidence
 # in the receiver-evidence map. ``\x00`` cannot occur in a Python identifier,
 # so the two key spaces cannot collide.
@@ -261,6 +266,57 @@ class _PythonScopeBindingVisitor(ast.NodeVisitor):
     def visit_Global(self, node: ast.Global) -> None:  # noqa: N802
         self.names.update(node.names)
 
+class _PythonBareBindingVisitor(_PythonScopeBindingVisitor):
+    """Collect function bindings, distinguishing explicit global declarations."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.globals: set[str] = set()
+
+    def visit_Global(self, node: ast.Global) -> None:  # noqa: N802
+        self.globals.update(node.names)
+
+    def visit_ExceptHandler(self, node: ast.ExceptHandler) -> None:  # noqa: N802
+        if node.name:
+            self.names.add(node.name)
+        self.generic_visit(node)
+
+    def visit_MatchAs(self, node: ast.MatchAs) -> None:  # noqa: N802
+        if node.name:
+            self.names.add(node.name)
+        self.generic_visit(node)
+
+    def visit_MatchStar(self, node: ast.MatchStar) -> None:  # noqa: N802
+        if node.name:
+            self.names.add(node.name)
+
+    def visit_MatchMapping(self, node: ast.MatchMapping) -> None:  # noqa: N802
+        if node.rest:
+            self.names.add(node.rest)
+        self.generic_visit(node)
+
+    def visit_ListComp(self, node: ast.ListComp) -> None:  # noqa: N802
+        self._visit_comprehension(node, [node.elt])
+
+    def visit_SetComp(self, node: ast.SetComp) -> None:  # noqa: N802
+        self._visit_comprehension(node, [node.elt])
+
+    def visit_DictComp(self, node: ast.DictComp) -> None:  # noqa: N802
+        self._visit_comprehension(node, [node.key, node.value])
+
+    def visit_GeneratorExp(self, node: ast.GeneratorExp) -> None:  # noqa: N802
+        self._visit_comprehension(node, [node.elt])
+
+    def _visit_comprehension(self, node, expressions) -> None:
+        # Comprehension iteration targets do not bind the enclosing scope.
+        for generator in node.generators:
+            self.visit(generator.iter)
+            for condition in generator.ifs:
+                self.visit(condition)
+        for expression in expressions:
+            self.visit(expression)
+
+
 def _python_function_scope_bindings(
     source: bytes,
 ) -> dict[tuple[int, int], tuple[frozenset[str], frozenset[str]]]:
@@ -295,6 +351,15 @@ def _python_function_scope_bindings(
         scopes[(node.lineno, node.col_offset)] = (
             frozenset(parameter_names), frozenset(bindings.names),
         )
+        bare_cache = _BARE_CALL_BINDINGS.get()
+        if bare_cache is not None:
+            bare = _PythonBareBindingVisitor()
+            for statement in node.body:
+                bare.visit(statement)
+            bare_cache[(node.lineno, node.col_offset)] = (
+                frozenset((bare.names | parameter_names) - bare.globals),
+                frozenset(bare.globals),
+            )
     return scopes
 
 
@@ -4456,9 +4521,11 @@ class CodeParser:
         actually parsed (issue #746).
         """
         token = _LOCAL_FUNCTION_NAMES.set({})
+        binding_token = _BARE_CALL_BINDINGS.set({})
         try:
             nodes, edges = self._extract_bytes(path, source)
         finally:
+            _BARE_CALL_BINDINGS.reset(binding_token)
             _LOCAL_FUNCTION_NAMES.reset(token)
         if (
             path.suffix.lower() in (".yaml", ".yml")
@@ -8514,6 +8581,9 @@ class CodeParser:
 
         resolved: list[EdgeInfo] = []
         for edge in edges:
+            if edge.extra.get("lexical_binding") == "local":
+                resolved.append(edge)
+                continue
             if (
                 edge.kind == "REFERENCES"
                 and edge.extra.get("julia_qualified_def")
@@ -18373,6 +18443,16 @@ class CodeParser:
                 )
             elif receiver_name or call_extra.get("receiver_form") == "expression":
                 target = call_name
+            elif (
+                (call_name in (import_map or {}) or call_name in (defined_names or set()))
+                and self._bare_call_shadowed(child, call_name, language)
+            ):
+                target = call_name
+                call_extra.update({
+                    "receiver_binding": "unknown",
+                    "lexical_binding": "local",
+                    "unresolved_targets": [],
+                })
             else:
                 target = self._resolve_call_target(
                     call_name, file_path, language,
@@ -20188,6 +20268,142 @@ class CodeParser:
         "typescript": _JS_LOCAL_FUNCTION_SCOPES,
         "tsx": _JS_LOCAL_FUNCTION_SCOPES,
     }
+
+    def _bare_call_shadowed(self, call, name: str, language: str) -> bool:
+        """A local binding hides a same-named file-scope callable."""
+        if language not in ("python", "javascript", "typescript", "tsx"):
+            return False
+        callee = call.child_by_field_name("function")
+        if callee is None or callee.type != "identifier":
+            return False
+        wanted = name.encode("utf-8")
+        cache = _BARE_CALL_BINDINGS.get()
+        functions = self._LOCAL_FUNCTION_SCOPES[language][1]
+        current = call.parent
+        previous = call
+        while current is not None:
+            if current.type in functions:
+                body = current.child_by_field_name("body")
+                if body is not None and body.id == previous.id:
+                    if self._parameters_bind_name(current, wanted):
+                        return True
+                    if language == "python":
+                        bindings = (cache or {}).get(
+                            (current.start_point[0] + 1, current.start_point[1]),
+                            (frozenset(), frozenset()),
+                        )
+                        if name in bindings[1]:
+                            return False
+                        if name in bindings[0]:
+                            return True
+                    elif name in self._js_bare_scope_names(current, True, cache):
+                        return True
+            elif language == "python" and current.type in (
+                "list_comprehension", "set_comprehension", "dictionary_comprehension",
+                "generator_expression",
+            ):
+                # The leftmost iterable is in the surrounding scope; a later
+                # iterable sees just the preceding for targets. The result
+                # expression sees all targets even though it appears first.
+                body = current.child_by_field_name("body")
+                in_body = body is not None and previous.id == body.id
+                for clause in current.named_children:
+                    if not in_body and clause.id == previous.id:
+                        break
+                    if clause.type == "for_in_clause":
+                        if self._python_target_binds(clause.child_by_field_name("left"), wanted):
+                            return True
+            elif language != "python" and current.type in (
+                "statement_block", "for_statement", "for_in_statement", "catch_clause",
+                "switch_body",
+            ):
+                if name in self._js_bare_scope_names(current, False, cache):
+                    return True
+            previous, current = current, current.parent
+        return False
+
+    @classmethod
+    def _python_target_binds(cls, node, name: bytes) -> bool:
+        if node is None:
+            return False
+        if node.type == "identifier":
+            return node.text == name
+        if node.type in ("pattern_list", "tuple_pattern", "list_pattern", "list_splat_pattern"):
+            return any(cls._python_target_binds(child, name) for child in node.named_children)
+        return False
+
+    @classmethod
+    def _js_pattern_names(cls, node) -> set[str]:
+        if node is None:
+            return set()
+        if node.type in ("identifier", "shorthand_property_identifier_pattern"):
+            return {node.text.decode("utf-8", errors="replace")}
+        if node.type in ("object_pattern", "array_pattern", "rest_pattern"):
+            return set().union(*(cls._js_pattern_names(n) for n in node.named_children))
+        if node.type in ("assignment_pattern", "object_assignment_pattern"):
+            return cls._js_pattern_names(node.child_by_field_name("left"))
+        if node.type == "pair_pattern":
+            return cls._js_pattern_names(node.child_by_field_name("value"))
+        if node.type in ("required_parameter", "optional_parameter"):
+            return cls._js_pattern_names(node.child_by_field_name("pattern"))
+        return set()
+
+    def _js_bare_scope_names(self, scope, function_scope: bool, cache) -> frozenset[str]:
+        key = (scope, function_scope)
+        if cache is not None and key in cache:
+            return cache[key][0]
+        names: set[str] = set()
+
+        def collect_declaration(node) -> None:
+            for declaration in node.named_children:
+                if declaration.type == "variable_declarator":
+                    names.update(self._js_pattern_names(declaration.child_by_field_name("name")))
+
+        if function_scope:
+            parameters = (
+                scope.child_by_field_name("parameters")
+                or scope.child_by_field_name("parameter")
+            )
+            if parameters is not None:
+                params = (
+                    [parameters] if parameters.type == "identifier" else parameters.named_children
+                )
+                for param in params:
+                    names.update(self._js_pattern_names(param))
+            body = scope.child_by_field_name("body")
+            stack = [body] if body is not None else []
+            functions = self._JS_LOCAL_FUNCTION_SCOPES[1]
+            while stack:
+                node = stack.pop()
+                if node.type in functions or node.type in ("class_declaration", "class"):
+                    continue
+                if node.type == "variable_declaration":
+                    collect_declaration(node)
+                if node.type == "for_in_statement" and any(c.type == "var" for c in node.children):
+                    names.update(self._js_pattern_names(node.child_by_field_name("left")))
+                stack.extend(node.named_children)
+        else:
+            children = (
+                [child for case in scope.named_children for child in case.named_children]
+                if scope.type == "switch_body" else scope.named_children
+            )
+            for node in children:
+                if node.type == "lexical_declaration":
+                    collect_declaration(node)
+                elif node.type in (
+                    "function_declaration", "generator_function_declaration", "class_declaration",
+                ):
+                    names.update(self._js_pattern_names(node.child_by_field_name("name")))
+            if scope.type == "catch_clause":
+                names.update(self._js_pattern_names(scope.child_by_field_name("parameter")))
+            if scope.type == "for_in_statement" and any(
+                child.type in ("let", "const") for child in scope.children
+            ):
+                names.update(self._js_pattern_names(scope.child_by_field_name("left")))
+        result = frozenset(names)
+        if cache is not None:
+            cache[key] = (result, frozenset())
+        return result
 
     def _find_local_function(self, node, name: str, language: str) -> Optional[bool]:
         """Find the function *name* means at *node* in a body around *node*.
